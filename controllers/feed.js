@@ -17,22 +17,20 @@ exports.getPosts = (req, res, next) => {
 exports.getPost = (req, res, next) => {
   const postId = req.params.postId;
 
-  Post.findById(postId)
-    .then((post) => {
-      if (!post) {
-        const error = new Error("Cound not find post!");
-        error.statusCode = 404;
-        throw error;
-      }
+  Post.findById(postId).then(post => {
+    if (!post) {
+      const error = new Error("Cound not find post!");
+      error.statusCode = 404;
+      throw error;
+    }
 
-      res.status(200).json({
-        message: "Post fetched.",
-        post: post,
-      });
-    })
-    .catch((err) => {
-      next(err);
+    res.status(200).json({
+      message: "Post fetched.",
+      post: post,
     });
+  }).catch(err => {
+    next(err);
+  });
 };
 
 exports.createPost = (req, res, next) => {
