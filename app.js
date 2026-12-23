@@ -20,7 +20,7 @@ app.use("/feed", feedRouter);
 app.use((error, req, res, next) => {
   console.log(error);
   if (res.headersSent) {
-    next(error);
+    return next(error);
   }
   const status = error.statusCode || 500;
   const message = error.message;
