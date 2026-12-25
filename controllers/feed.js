@@ -4,16 +4,36 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 exports.getPosts = (req, res, next) => {
-  Post.find()
-    .then((posts) => {
-      res.status(200).json({
-        message: "Fetched posts successfully",
-        posts: posts,
-      });
-    })
-    .catch((err) => {
-      next(err);
-    });
+    const currentPage = Number(req.query.page ?? 1);
+    const perPage = 2;
+    let totalItems;
+
+    if (!Number.isSafeInteger(currentPage) || currentPage < 1) {
+        const error = new Error("Invalid page number.");
+        error.statusCode = 400;
+        throw error;
+    }
+
+    Post.countDocuments()
+        .then((count) => {
+            totalItems = count;
+
+            return Post.find()
+                .sort({ createdAt: -1, _id: -1 })
+                .skip((currentPage - 1) * perPage)
+                .limit(perPage);
+        })
+        .then((posts) => {
+            res.status(200).json({
+                message: "Fetched posts successfully.",
+                posts: posts,
+                totalItems: totalItems,
+                totalPages: Math.ceil(totalItems / perPage),
+            });
+        })
+        .catch((err) => {
+            next(err);
+        });
 };
 
 exports.getPost = (req, res, next) => {
@@ -120,6 +140,31 @@ exports.updatePost = (req, res, next) => {
       next(err);
     });
 };
+
+exports.deletePost = (req, res, next) => {
+  const postId = req.params.postId;
+
+  Post.findByIdAndDelete(postId)
+      .then((post) => {
+        if (!post) {
+          const error = new Error("Could not find post.");
+          error.statusCode = 404;
+          throw error;
+        }
+
+        if (post.imageUrl && post.imageUrl !== "images/screenshot.png") {
+          clearImage(post.imageUrl);
+        }
+
+        res.status(200).json({
+          message: "Post deleted!",
+        });
+      })
+      .catch((err) => {
+        next(err);
+      });
+};
+
 
 function clearImage(filePath) {
   const absolutePath = path.join(__dirname, "..", filePath);
