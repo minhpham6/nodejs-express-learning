@@ -1,7 +1,7 @@
 const express = require("express");
 const feedRouter = require("./routes/feed");
 const mongoose = require("mongoose");
-const path = require("path");
+const path = require("node:path");
 
 const app = express();
 
