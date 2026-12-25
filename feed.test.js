@@ -6,6 +6,13 @@ const { Writable } = require("node:stream");
 delete process.env.CLOUDINARY_URL;
 delete process.env.MONGODB_URI;
 const mongoose = require("mongoose");
+const { randomBytes } = require("node:crypto");
+const User = require("./models/user");
+const jwt = require("jsonwebtoken");
+const argon2 = require("argon2");
+process.env.JWT_SECRET = randomBytes(32).toString("hex");
+delete process.env.JWT_EXPIRES_IN;
+let user, authorization;
 const Post = require("./models/post");
 const { uploader } = require("cloudinary").v2;
 const id = "1234567890abcdef12345678";
@@ -30,7 +37,12 @@ async function start(mode) {
   servers.push(server);
   await once(server, "listening");
   const base = "http://127.0.0.1:" + server.address().port;
-  return async (route, method = "GET", body, headers = {}) => {
+  return async (
+    route,
+    method = "GET",
+    body,
+    headers = ["POST", "PUT", "DELETE"].includes(method) ? authorization : {},
+  ) => {
     const res = await fetch(base + route, {
       method,
       body,
@@ -64,9 +76,36 @@ function fail() {
 beforeEach((t) => {
   process.env.CLOUDINARY_URL = "mock";
   calls = [];
-  post = { ...old, save: async () => calls.push("save") };
-  t.mock.method(Post, "findById", async () => post);
-  t.mock.method(Post, "findByIdAndDelete", async () => {
+  user = {
+    _id: new mongoose.Types.ObjectId(),
+    name: "Minh",
+    email: "example@example.com",
+  };
+  authorization = {
+    Authorization:
+      "Bearer " +
+      jwt.sign({ sub: String(user._id) }, process.env.JWT_SECRET, {
+        expiresIn: 3600,
+      }),
+  };
+  post = { ...old, creator: user._id };
+  t.mock.method(User, "findById", async (id) =>
+    user._id.equals(id) ? user : null,
+  );
+  t.mock.method(Post, "findById", () => ({
+    lean: async () => (post ? { ...post } : null),
+  }));
+  t.mock.method(Post, "populate", async (docs, options) => {
+    assert.equal(options.select, "_id name");
+    for (const doc of docs) doc.creator = { _id: user._id, name: user.name };
+  });
+  t.mock.method(Post, "findOneAndUpdate", async (filter, update) => {
+    assert.equal(filter.creator, user._id);
+    calls.push("save");
+    return { ...post, ...update.$set };
+  });
+  t.mock.method(Post, "findOneAndDelete", async (filter) => {
+    assert.equal(filter.creator, user._id);
     calls.push("delete");
     return post;
   });
@@ -96,23 +135,6 @@ beforeEach((t) => {
   });
 });
 
-test("production rejects writes before parsing JSON or multipart without Cloudinary", async () => {
-  delete process.env.CLOUDINARY_URL;
-  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
-    const res = await prod(
-      method === "POST" ? "/feed/post" : path,
-      method,
-      form(png, "text/plain"),
-    );
-    assert.equal(res.status, 403);
-  }
-  assert.equal(
-    (await prod(path, "PUT", "{", { "Content-Type": "application/json" }))
-      .status,
-    403,
-  );
-  assert.deepEqual(calls, []);
-});
 test("CORS and preflight", async () => {
   for (const [client, origin] of [
     [dev, "http://localhost:5173"],
@@ -156,16 +178,22 @@ test("pagination, permissions and detail response", async (t) => {
     },
     limit(n) {
       assert.equal(n, 2);
-      return [old];
+      return this;
+    },
+    lean() {
+      return [{ ...post }];
     },
   }));
   for (const client of [dev, prod]) {
     const { data } = await client("/feed/posts?page=2");
     assert.equal(data.totalItems, 5);
     assert.equal(data.totalPages, 3);
-    assert.deepEqual(data.posts, [old]);
-    assert.equal(data.canEdit, client === dev);
-    assert.deepEqual((await client(path)).data.post, old);
+    const expected = {
+      ...old,
+      creator: { name: user.name, _id: String(user._id) },
+    };
+    assert.deepEqual(data.posts, [expected]);
+    assert.deepEqual((await client(path)).data.post, expected);
   }
   assert.equal((await dev("/feed/posts?page=0")).status, 400);
 });
@@ -175,7 +203,7 @@ test("invalid and missing posts", async () => {
   assert.equal((await dev(path)).status, 404);
   assert.equal((await dev(path, "PUT", form())).status, 404);
   assert.equal((await dev(path, "DELETE")).status, 404);
-  assert.deepEqual(calls, ["delete"]);
+  assert.deepEqual(calls, []);
 });
 test("reject invalid fields, missing, fake, oversized and unsupported files before upload", async () => {
   for (const body of [
@@ -228,7 +256,7 @@ test("update removes old image only after save", async () => {
   assert.deepEqual(calls, ["upload", "save", "posts/old"]);
 });
 test("failed update removes new image only", async () => {
-  post.save = fail;
+  Post.findOneAndUpdate.mock.mockImplementation(fail);
   assert.equal((await dev(path, "PUT", form())).status, 500);
   assert.deepEqual(calls, ["upload", "posts/new"]);
 });
@@ -238,6 +266,7 @@ test("delete skips default, external and legacy images", async () => {
     { ...old, imageUrl: "https://example.org/photo.jpg" },
     { imageUrl: old.imageUrl },
   ]) {
+    post.creator = user._id;
     assert.equal((await dev(path, "DELETE")).status, 200);
   }
   assert.deepEqual(calls, ["delete", "delete", "delete"]);
@@ -266,12 +295,238 @@ test("JPEG, JPG and WebP headers are accepted", async () => {
   }
 });
 test("failed database delete leaves the image alone", async () => {
-  Post.findByIdAndDelete.mock.mockImplementation(fail);
+  Post.findOneAndDelete.mock.mockImplementation(fail);
   assert.equal((await dev(path, "DELETE")).status, 500);
   assert.deepEqual(calls, []);
 });
 test("missing Cloudinary configuration prevents uploads", async () => {
   delete process.env.CLOUDINARY_URL;
   assert.equal((await dev("/feed/post", "POST", form())).status, 503);
+  assert.deepEqual(calls, []);
+});
+test("unauthenticated writes fail before multipart parsing", async () => {
+  for (const method of ["POST", "PUT", "DELETE"]) {
+    const res = await prod(
+      method === "POST" ? "/feed/post" : path,
+      method,
+      form(png, "text/plain"),
+      {},
+    );
+    assert.equal(res.status, 401);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("production supports authenticated CRUD and public reads", async () => {
+  const created = await prod("/feed/post", "POST", form());
+  assert.equal(created.status, 201);
+  assert.equal(created.data.post.creator, String(user._id));
+  assert.equal((await prod(path)).status, 200);
+  assert.equal((await prod(path, "PUT", form(null))).status, 200);
+  assert.equal((await prod(path, "DELETE")).status, 200);
+  assert.deepEqual(calls, ["upload", "create", "save", "delete", "posts/old"]);
+});
+
+test("other accounts cannot change posts or trigger uploads", async () => {
+  post.creator = new mongoose.Types.ObjectId();
+  for (const method of ["PUT", "DELETE"]) {
+    assert.equal((await prod(path, method, form())).status, 403);
+    assert.equal(
+      (await prod(path, method, form(png, "text/plain"))).status,
+      403,
+    );
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("legacy authors remain public without granting ownership by name or embedded ID", async () => {
+  post.creator = { name: user.name, email: user.email, _id: user._id };
+  const res = await prod(path);
+  assert.deepEqual(res.data.post.creator, { name: user.name });
+  assert.equal((await prod(path, "PUT", form())).status, 403);
+  assert.equal((await prod(path, "DELETE")).status, 403);
+  assert.deepEqual(calls, []);
+});
+
+test("post creation quota rejects before upload and is scoped to the user", async () => {
+  for (let i = 0; i < 10; i++)
+    assert.equal((await dev("/feed/post", "POST", form())).status, 201);
+  assert.equal((await dev("/feed/post", "POST", form())).status, 429);
+  assert.equal(uploader.upload_stream.mock.callCount(), 10);
+});
+
+test("reject client supplied ownership and image fields", async () => {
+  const res = await dev(
+    path,
+    "PUT",
+    JSON.stringify({
+      title: "Hello",
+      content: "World",
+      creator: id,
+      imagePublicId: "someone/else",
+      imageUrl: "bad",
+    }),
+    { ...authorization, "content-type": "application/json" },
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.data.post.creator, String(user._id));
+  assert.equal(res.data.post.imagePublicId, old.imagePublicId);
+  assert.deepEqual(calls, ["save"]);
+});
+
+test("concurrent replacement rolls back only the new image", async () => {
+  Post.findOneAndUpdate.mock.mockImplementation(async () => null);
+  assert.equal((await prod(path, "PUT", form())).status, 409);
+  assert.deepEqual(calls, ["upload", "posts/new"]);
+});
+
+function auth(route, body) {
+  return prod("/auth/" + route, "POST", JSON.stringify(body), {
+    "Content-Type": "application/json",
+  });
+}
+const credentials = {
+  email: "  Example@Example.com ",
+  password: "  correct password  ",
+};
+const signup = { ...credentials, name: " Test User " };
+
+test("signup stores an Argon2id hash, preserves spaces and returns only the profile", async (t) => {
+  t.mock.method(User, "exists", async () => null);
+  t.mock.method(User, "create", async (fields) => new User(fields));
+  const res = await auth("signup", signup);
+  assert.equal(res.status, 201);
+  const saved = User.create.mock.calls[0].arguments[0];
+  assert.match(saved.password, /^\$argon2id\$/);
+  assert.ok(await argon2.verify(saved.password, credentials.password));
+  assert.equal(saved.email, "example@example.com");
+  assert.equal(saved.name, "Test User");
+  assert.deepEqual(Object.keys(res.data.user).sort(), ["_id", "email", "name"]);
+  assert.doesNotMatch(JSON.stringify(res.data), /password|argon2/);
+});
+test("signup handles both existing addresses and duplicate key races", async (t) => {
+  t.mock.method(User, "exists", async () => true);
+  assert.equal((await auth("signup", signup)).status, 409);
+  User.exists.mock.mockImplementation(async () => null);
+  t.mock.method(User, "create", async () => {
+    throw Object.assign(new Error(), { code: 11000 });
+  });
+  assert.equal((await auth("signup", signup)).status, 409);
+});
+test("invalid signup fails validation without leaking password", async () => {
+  const res = await auth("signup", {
+    name: "a",
+    email: "bad",
+    password: "short",
+  });
+  assert.equal(res.status, 422);
+  assert.doesNotMatch(JSON.stringify(res.data), /short/);
+});
+
+test("login returns a signed one-hour token and /me checks the current user", async (t) => {
+  const password = await argon2.hash(credentials.password);
+  t.mock.method(User, "findOne", ({ email }) => ({
+    select: async () => (email === user.email ? { ...user, password } : null),
+  }));
+  const res = await auth("login", credentials);
+  assert.equal(res.status, 200);
+  const { token, expiresIn } = res.data;
+  assert.equal(expiresIn, 3600);
+  const payload = jwt.verify(token, process.env.JWT_SECRET, {
+    algorithms: ["HS256"],
+  });
+  assert.equal(payload.sub, String(user._id));
+  assert.equal(payload.exp - payload.iat, expiresIn);
+  assert.deepEqual(Object.keys(payload).sort(), ["exp", "iat", "sub"]);
+  const me = await prod("/auth/me", "GET", undefined, {
+    Authorization: "Bearer " + token,
+  });
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.data.user, res.data.user);
+  assert.doesNotMatch(JSON.stringify([me.data, res.data]), /password|argon2/);
+});
+test("unknown email and wrong password have the same response", async (t) => {
+  const password = await argon2.hash("different password");
+  t.mock.method(User, "findOne", () => ({
+    select: async () => ({ ...user, password }),
+  }));
+  const wrong = await auth("login", credentials);
+  User.findOne.mock.mockImplementation(() => ({ select: async () => null }));
+  const missing = await auth("login", credentials);
+  assert.equal(wrong.status, 401);
+  assert.equal(missing.status, 401);
+  assert.deepEqual(wrong.data, missing.data);
+});
+test("reject missing, malformed, expired, incorrectly signed and unsupported JWTs", async () => {
+  const sub = String(user._id);
+  for (const header of [
+    "",
+    "Basic invalid",
+    "Bearer invalid",
+    "Bearer " + jwt.sign({ sub }, process.env.JWT_SECRET, { expiresIn: -1 }),
+    "Bearer " + jwt.sign({ sub }, randomBytes(32), { expiresIn: 60 }),
+    "Bearer " +
+      jwt.sign({ sub }, process.env.JWT_SECRET, {
+        algorithm: "HS384",
+        expiresIn: 60,
+      }),
+    "Bearer " + jwt.sign({ sub }, process.env.JWT_SECRET),
+  ]) {
+    assert.equal(
+      (await prod("/auth/me", "GET", undefined, { Authorization: header }))
+        .status,
+      401,
+    );
+  }
+  User.findById.mock.mockImplementation(async () => null);
+  assert.equal(
+    (await prod("/auth/me", "GET", undefined, authorization)).status,
+    401,
+  );
+});
+
+test("Mongoose populates only referenced users on a mixed page", async (t) => {
+  Post.populate.mock.restore();
+  t.mock.method(Post, "countDocuments", async () => 2);
+  t.mock.method(Post.collection, "find", () => ({
+    toArray: async () => [
+      { ...post },
+      { creator: { name: "Legacy", email: "hidden@example.org" } },
+    ],
+  }));
+  t.mock.method(User.collection, "find", (query, options) => {
+    assert.deepEqual(Object.keys(options.projection).sort(), ["_id", "name"]);
+    assert.equal(query._id.$in.length, 1);
+    assert.ok(user._id.equals(query._id.$in[0]));
+    return { toArray: async () => [{ _id: user._id, name: user.name }] };
+  });
+  const res = await prod("/feed/posts");
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    res.data.posts.map((p) => p.creator),
+    [{ _id: String(user._id), name: user.name }, { name: "Legacy" }],
+  );
+});
+
+test("login and signup have independent IP limits", async () => {
+  const limits = require("./middleware/limits");
+  for (const [route, count] of [
+    ["signup", 5],
+    ["login", 15],
+  ]) {
+    await limits[route].resetKey("127.0.0.1");
+    for (let i = 0; i < count; i++)
+      assert.equal((await auth(route, {})).status, 422);
+    assert.equal((await auth(route, {})).status, 429);
+    await limits[route].resetKey("127.0.0.1");
+  }
+});
+test("owner update quota runs before file parsing", async () => {
+  for (let i = 0; i < 30; i++)
+    assert.equal(
+      (await prod(path, "PUT", form(png, "text/plain"))).status,
+      422,
+    );
+  assert.equal((await prod(path, "PUT", form())).status, 429);
   assert.deepEqual(calls, []);
 });

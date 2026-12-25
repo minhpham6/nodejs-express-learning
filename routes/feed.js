@@ -4,6 +4,8 @@ const { isObjectIdOrHexString } = require("mongoose");
 const router = express.Router();
 const upload = require("../middleware/upload");
 const HttpError = require("../middleware/http-error");
+const isAuth = require("../middleware/is-auth");
+const limits = require("../middleware/limits");
 const feed = require("../controllers/feed");
 
 router.param("postId", (req, res, next, id) => {
@@ -32,8 +34,22 @@ const validate = [
 
 router.get("/posts", feed.getPosts);
 router.get("/post/:postId", feed.getPost);
-router.post("/post", upload, validate, feed.createPost);
-router.put("/post/:postId", upload, validate, feed.updatePost);
-router.delete("/post/:postId", feed.deletePost);
-
+const parsePost = [express.json(), upload, ...validate];
+router.post(
+  "/post",
+  isAuth,
+  limits.createPost,
+  limits.upload,
+  ...parsePost,
+  feed.createPost,
+);
+router.put(
+  "/post/:postId",
+  isAuth,
+  feed.requireOwner,
+  limits.upload,
+  ...parsePost,
+  feed.updatePost,
+);
+router.delete("/post/:postId", isAuth, feed.requireOwner, feed.deletePost);
 module.exports = router;

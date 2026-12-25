@@ -20,7 +20,6 @@ exports.uploadImage = async (file) => {
   if (!process.env.CLOUDINARY_URL)
     throw new HttpError(503, "Image uploads are unavailable.");
   try {
-    // The SDK loads CLOUDINARY_URL on first use. Read-only servers never need it.
     const cloudinary = require("cloudinary").v2;
     const result = await new Promise((resolve, reject) => {
       const stream = cloudinary.uploader.upload_stream(
@@ -38,6 +37,7 @@ exports.uploadImage = async (file) => {
       throw new Error("Incomplete upload");
     return { imageUrl: result.secure_url, imagePublicId: result.public_id };
   } catch {
+    console.error("Cloudinary upload failed.");
     throw new HttpError(502, "Image upload failed. Please try again.");
   }
 };
