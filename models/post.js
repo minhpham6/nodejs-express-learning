@@ -10,6 +10,7 @@ const postSchema = new Schema(
       type: String,
       required: true,
     },
+    imagePublicId: String,
     content: {
       type: String,
       required: true,

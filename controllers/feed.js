@@ -1,177 +1,80 @@
-const { validationResult } = require("express-validator");
 const Post = require("../models/post");
-const fs = require("node:fs");
-const path = require("node:path");
+const HttpError = require("../middleware/http-error");
+const { uploadImage, removeImage } = require("../cloudinary");
 
-exports.getPosts = (req, res, next) => {
-    const currentPage = Number(req.query.page ?? 1);
-    const perPage = 2;
-    let totalItems;
-
-    if (!Number.isSafeInteger(currentPage) || currentPage < 1) {
-        const error = new Error("Invalid page number.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    Post.countDocuments()
-        .then((count) => {
-            totalItems = count;
-
-            return Post.find()
-                .sort({ createdAt: -1, _id: -1 })
-                .skip((currentPage - 1) * perPage)
-                .limit(perPage);
-        })
-        .then((posts) => {
-            res.status(200).json({
-                message: "Fetched posts successfully.",
-                posts: posts,
-                totalItems: totalItems,
-                totalPages: Math.ceil(totalItems / perPage),
-            });
-        })
-        .catch((err) => {
-            next(err);
-        });
-};
-
-exports.getPost = (req, res, next) => {
-  const postId = req.params.postId;
-
-  Post.findById(postId)
-    .then((post) => {
-      if (!post) {
-        const error = new Error("Cound not find post!");
-        error.statusCode = 404;
-        throw error;
-      }
-
-      res.status(200).json({
-        message: "Post fetched.",
-        post: post,
-      });
-    })
-    .catch((err) => {
-      next(err);
-    });
-};
-
-exports.createPost = (req, res, next) => {
-  const errors = validationResult(req);
-
-  if (!errors.isEmpty()) {
-    const error = new Error("Validation failed!");
-    error.statusCode = 422;
-    throw error;
-  }
-
-  if (!req.file) {
-    const error = new Error("No image provided.");
-    error.statusCode = 422;
-    throw error;
-  }
-
-  const title = req.body.title;
-  const content = req.body.content;
-  const imageUrl = req.file.path.replaceAll("\\", "/");
-
-  Post.create({
-    title,
-    content,
-    imageUrl,
-    creator: {
-      name: "Minh",
-    },
-  })
-    .then((result) => {
-      res.status(201).json({
-        message: "Post created",
-        post: result,
-      });
-    })
-    .catch((err) => {
-      next(err);
-    });
-};
-
-exports.updatePost = (req, res, next) => {
-  const postId = req.params.postId;
-  const errors = validationResult(req);
-
-  if (!errors.isEmpty()) {
-    const error = new Error("Validation failed!");
-    error.statusCode = 422;
-    throw error;
-  }
-
-  const title = req.body.title;
-  const content = req.body.content;
-  let oldImageUrl;
-
-  Post.findById(postId)
-    .then((post) => {
-      if (!post) {
-        const error = new Error("Could not find post.");
-        error.statusCode = 404;
-        throw error;
-      }
-
-      if (req.file) {
-        oldImageUrl = post.imageUrl;
-        post.imageUrl = req.file.path.replaceAll("\\", "/");
-      }
-
-      post.title = title;
-      post.content = content;
-
-      return post.save();
-    })
-    .then((result) => {
-      if (oldImageUrl && oldImageUrl !== "images/screenshot.png") {
-        clearImage(oldImageUrl);
-      }
-      res.status(200).json({
-        message: "Post updated!",
-        post: result,
-      });
-    })
-    .catch((err) => {
-      next(err);
-    });
-};
-
-exports.deletePost = (req, res, next) => {
-  const postId = req.params.postId;
-
-  Post.findByIdAndDelete(postId)
-      .then((post) => {
-        if (!post) {
-          const error = new Error("Could not find post.");
-          error.statusCode = 404;
-          throw error;
-        }
-
-        if (post.imageUrl && post.imageUrl !== "images/screenshot.png") {
-          clearImage(post.imageUrl);
-        }
-
-        res.status(200).json({
-          message: "Post deleted!",
-        });
-      })
-      .catch((err) => {
-        next(err);
-      });
-};
-
-
-function clearImage(filePath) {
-  const absolutePath = path.join(__dirname, "..", filePath);
-
-  fs.unlink(absolutePath, (err) => {
-    if (err) {
-      console.log(err);
-    }
+exports.getPosts = async (req, res) => {
+  const page = Number(req.query.page ?? 1);
+  const perPage = 2;
+  if (!Number.isSafeInteger(page) || page < 1)
+    throw new HttpError(400, "Invalid page number.");
+  const totalItems = await Post.countDocuments();
+  const posts = await Post.find()
+    .sort({ createdAt: -1, _id: -1 })
+    .skip((page - 1) * perPage)
+    .limit(perPage);
+  res.json({
+    message: "Fetched posts successfully.",
+    posts,
+    totalItems,
+    totalPages: Math.ceil(totalItems / perPage),
+    canEdit: req.app.locals.canEdit,
   });
+};
+
+async function findPost(id) {
+  const post = await Post.findById(id);
+  if (!post) throw new HttpError(404, "Post not found.");
+  return post;
 }
+
+exports.getPost = async (req, res) => {
+  const post = await findPost(req.params.postId);
+  res.json({ message: "Post fetched.", post });
+};
+
+exports.createPost = async (req, res) => {
+  if (!req.file) throw new HttpError(422, "Select an image.");
+  const { title, content } = req.body;
+  const image = await uploadImage(req.file);
+  let post;
+  try {
+    post = await Post.create({
+      title,
+      content,
+      ...image,
+      creator: { name: "Minh" },
+    });
+  } catch (error) {
+    await removeImage(image);
+    throw error;
+  }
+  res.status(201).json({ message: "Post created.", post });
+};
+
+exports.updatePost = async (req, res) => {
+  const post = await findPost(req.params.postId);
+  const oldImage = {
+    imageUrl: post.imageUrl,
+    imagePublicId: post.imagePublicId,
+  };
+  const newImage = req.file ? await uploadImage(req.file) : null;
+  try {
+    post.title = req.body.title;
+    post.content = req.body.content;
+    if (newImage) Object.assign(post, newImage);
+    await post.save();
+  } catch (error) {
+    if (newImage) await removeImage(newImage);
+    throw error;
+  }
+  if (newImage && newImage.imagePublicId !== oldImage.imagePublicId)
+    await removeImage(oldImage);
+  res.json({ message: "Post updated.", post });
+};
+
+exports.deletePost = async (req, res) => {
+  const post = await Post.findByIdAndDelete(req.params.postId);
+  if (!post) throw new HttpError(404, "Post not found.");
+  await removeImage(post);
+  res.json({ message: "Post deleted." });
+};

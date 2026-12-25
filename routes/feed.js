@@ -1,32 +1,39 @@
 const express = require("express");
-const { body } = require("express-validator");
+const { body, validationResult } = require("express-validator");
+const { isObjectIdOrHexString } = require("mongoose");
 const router = express.Router();
 const upload = require("../middleware/upload");
-const feedController = require("../controllers/feed");
+const HttpError = require("../middleware/http-error");
+const feed = require("../controllers/feed");
 
-router.get("/posts", feedController.getPosts);
-router.get("/post/:postId", feedController.getPost);
+router.param("postId", (req, res, next, id) => {
+  if (!isObjectIdOrHexString(id)) throw new HttpError(400, "Invalid post ID.");
+  next();
+});
 
-router.post(
-  "/post",
-  upload.single("image"),
-  [
-    body("title").trim().isLength({ min: 5 }),
-    body("content").trim().isLength({ min: 5 }),
-  ],
-  feedController.createPost,
-);
+const validate = [
+  body("title").isString().bail().trim().isLength({ min: 5 }),
+  body("content").isString().bail().trim().isLength({ min: 5 }),
+  (req, res, next) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      const fields = errors
+        .array()
+        .map((e) => e.path)
+        .join(", ");
+      throw new HttpError(
+        422,
+        "Enter at least 5 characters for: " + fields + ".",
+      );
+    }
+    next();
+  },
+];
 
-router.put(
-  "/post/:postId",
-  upload.single("image"),
-  [
-    body("title").trim().isLength({ min: 5 }),
-    body("content").trim().isLength({ min: 5 }),
-  ],
-  feedController.updatePost,
-);
-
-router.delete("/post/:postId", feedController.deletePost);
+router.get("/posts", feed.getPosts);
+router.get("/post/:postId", feed.getPost);
+router.post("/post", upload, validate, feed.createPost);
+router.put("/post/:postId", upload, validate, feed.updatePost);
+router.delete("/post/:postId", feed.deletePost);
 
 module.exports = router;

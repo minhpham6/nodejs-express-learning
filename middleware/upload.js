@@ -1,29 +1,25 @@
 const multer = require("multer");
-const path = require("path");
-const { randomUUID } = require("node:crypto");
+const HttpError = require("./http-error");
 
-const fileStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, "images");
-  },
-  filename: (req, file, cb) => {
-    cb(null, randomUUID() + path.extname(file.originalname));
-  },
-});
-
-const fileFilter = (req, file, cb) => {
-  if (
-    file.mimetype === "image/png" ||
-    file.mimetype === "image/jpg" ||
-    file.mimetype === "image/jpeg"
-  ) {
+const types = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 2 },
+  fileFilter(req, file, cb) {
+    if (!types.includes(file.mimetype))
+      return cb(new HttpError(422, "Select a JPEG, PNG or WebP image."));
     cb(null, true);
-  } else {
-    cb(null, false);
-  }
-};
+  },
+}).single("image");
 
-module.exports = multer({
-  storage: fileStorage,
-  fileFilter: fileFilter,
-});
+module.exports = (req, res, next) => {
+  upload(req, res, (error) => {
+    if (
+      error &&
+      !(error instanceof multer.MulterError || error instanceof HttpError)
+    ) {
+      return next(new HttpError(400, "Invalid multipart request."));
+    }
+    next(error);
+  });
+};
